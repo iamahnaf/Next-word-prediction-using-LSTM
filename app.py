@@ -350,18 +350,16 @@ def main() -> None:
     )
 
     # Sidebar: Artifact loading & settings
-    st.sidebar.header("Model & Vocabulary")
+    st.sidebar.header("Settings")
 
-    uploaded_model = st.sidebar.file_uploader(
-        "Upload model checkpoint (.pt)",
-        type=["pt", "pth"],
-        help=f"Optional override. Defaults to `{DEFAULT_MODEL_PATH}` in the project root.",
-    )
-    uploaded_data = st.sidebar.file_uploader(
-        "Upload dataset CSV (`qoute_dataset.csv`)",
-        type=["csv"],
-        help="Required to rebuild the exact Keras word_index used during training.",
-    )
+    default_csv = find_default_dataset()
+    uploaded_data = None
+    if default_csv is None:
+        uploaded_data = st.sidebar.file_uploader(
+            "Upload `qoute_dataset.csv` (needed for word dictionary)",
+            type=["csv"],
+            help="The `.pt` file only saved model weights, not the word-to-index vocabulary.",
+        )
 
     max_len = st.sidebar.number_input(
         "Max sequence length",
@@ -371,6 +369,13 @@ def main() -> None:
         step=5,
         help="Training sequences were pre-padded to 745 tokens.",
     )
+
+    with st.sidebar.expander("Advanced: use a different model"):
+        uploaded_model = st.file_uploader(
+            "Replace model checkpoint (.pt)",
+            type=["pt", "pth"],
+            help=f"Optional override. By default, `{DEFAULT_MODEL_PATH}` is loaded automatically.",
+        )
 
     # Dependency checks
     missing_deps = []
@@ -415,7 +420,6 @@ def main() -> None:
     tokenizer = None
     index_to_word = None
     data_stats = None
-    default_csv = find_default_dataset()
     vocab_size = model_meta["vocab_size"] if model_meta else DEFAULT_VOCAB_SIZE
 
     try:

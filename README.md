@@ -9,14 +9,15 @@ Repository: <https://github.com/iamahnaf/Next-word-prediction-using-LSTM>
 ## Project Overview
 
 This repository includes:
-1. **Training notebook (`Next_word_predict.ipynb`)**: Loads and cleans the quotes dataset, tokenizes words with Keras `Tokenizer`, builds prefix-to-next-word training pairs, and trains both a PyTorch `NextWordRNN` (10 epochs) and a PyTorch `NextWordLSTM` (100 epochs).
-2. **Inference notebook (`next_word.ipynb`)**: Loads the saved PyTorch checkpoint (`next_word_LSTM.pt`), rebuilds the vocabulary from `qoute_dataset.csv`, and runs top-K next-word prediction and greedy multi-word text generation.
+1. **Training notebook (`Next_word_predict.ipynb`)**: Loads and cleans `qoute_dataset.csv`, tokenizes words with Keras `Tokenizer`, builds prefix-to-next-word training pairs, and trains both a PyTorch `NextWordRNN` (10 epochs) and a PyTorch `NextWordLSTM` (100 epochs).
+2. **Inference notebook (`model.ipynb`)**: Loads the saved PyTorch checkpoint (`next_word_LSTM.pt`), rebuilds the vocabulary from `qoute_dataset.csv`, and runs top-K next-word prediction and greedy multi-word text generation.
 3. **Trained model weights (`next_word_LSTM.pt`)**: Saved PyTorch `state_dict` (~9.7 MB).
-4. **Streamlit UI (`app.py`)**: Interactive web app for top-K next-word prediction, interactive word-by-word sentence building, greedy/temperature-sampled text generation, and inspecting model details & training metrics.
+4. **Exported vocabulary (`word_index.json`)**: Prebuilt word-to-index dictionary (8,978 unique words) so the Streamlit app never asks for a dataset or model upload and does **not** require TensorFlow at runtime.
+5. **Streamlit UI (`app.py`)**: Styled dark-mode web app with custom CSS, top-K next-word prediction, interactive click-to-append sentence building, greedy/temperature-sampled text generation, and training insights.
 
 > **Important Note on `next_word_LSTM.pt`:**  
 > Despite the filename, the currently committed `next_word_LSTM.pt` checkpoint actually stores weights from **`NextWordRNN`** (`embedding.weight`, `rnn.weight_ih_l0`, `rnn.weight_hh_l0`, `rnn.bias_ih_l0`, `rnn.bias_hh_l0`, `fc.weight`, `fc.bias`), with archive prefix `next_word_rnn/`.  
-> The Streamlit app (`app.py`) automatically detects whether a loaded `.pt` checkpoint belongs to `NextWordRNN` or `NextWordLSTM` by inspecting its `state_dict` keys, so it works out of the box with both `next_word_LSTM.pt` and any `NextWordLSTM` checkpoint (such as `best_model.pt` saved by the training notebook).
+> The Streamlit app (`app.py`) automatically detects whether a loaded `.pt` checkpoint belongs to `NextWordRNN` or `NextWordLSTM` by inspecting its `state_dict` keys.
 
 ---
 
@@ -24,15 +25,17 @@ This repository includes:
 
 ```text
 next_word_prediction/
-├── app.py                   # Interactive Streamlit web application
+├── .streamlit/
+│   └── config.toml          # Dark indigo theme matching custom CSS
+├── app.py                   # Premium Streamlit web application
+├── model.ipynb              # Standalone inference & testing notebook
 ├── next_word_LSTM.pt        # Saved PyTorch state_dict (~9.7 MB; NextWordRNN weights)
 ├── Next_word_predict.ipynb  # Data preprocessing & PyTorch RNN/LSTM training notebook
-├── next_word.ipynb          # Standalone inference & testing notebook
-├── requirements.txt         # Python dependencies
+├── qoute_dataset.csv        # Quotes dataset (3,038 quotes)
+├── word_index.json          # Prebuilt vocabulary mapping (8,978 words)
+├── requirements.txt         # Lightweight deployment dependencies (no TensorFlow required)
 └── README.md                # Project documentation
 ```
-
-> **Dataset not committed:** `qoute_dataset.csv` is **not** included in this repository, and the `.pt` file stores model weights only (not the `word_index`). To run live predictions locally, place `qoute_dataset.csv` in the project root directory or upload it through the Streamlit sidebar.
 
 ---
 
@@ -132,15 +135,19 @@ Output recorded in `next_word.ipynb` using `next_word_LSTM.pt` (`NextWordRNN` we
 ## Running the Streamlit UI
 
 ```bash
-streamlit run app.py
+python -m streamlit run app.py
 ```
 
-The app provides three tabs:
-- **Next-Word Predictor**: Enter a phrase (or click an example prompt), adjust `Top-K`, view a probability bar chart & table, and click `+ <word>` buttons to append predicted words interactively.
+The app loads `next_word_LSTM.pt` and `word_index.json` **automatically**—no file uploads required—and provides three tabs:
+- **Next-Word Predictor**: Enter a phrase (or click an example prompt), adjust `Top-K`, view a styled Altair probability bar chart & table, and click `+ <word>` chips to append predicted words interactively.
 - **Text Generator**: Enter a seed phrase, choose how many words to generate (1–30), and pick between **Greedy** decoding and **Temperature Sampling**.
-- **Model & Project Info**: Inspect the loaded checkpoint metadata, tensor shapes, dataset statistics, and recorded training curves from `Next_word_predict.ipynb`.
+- **Model & Insights**: View KPI metrics, recorded RNN training curves, the loaded checkpoint architecture/tensor shapes, and sample quotes from the corpus.
 
-You can also upload a different `.pt` checkpoint (e.g. a trained `NextWordLSTM` `best_model.pt`) or `qoute_dataset.csv` directly in the sidebar without editing any code.
+## Deploying to Streamlit Community Cloud
+
+1. Commit and push these files to GitHub: `app.py`, `next_word_LSTM.pt`, `word_index.json`, `requirements.txt`, and `.streamlit/config.toml` (plus `qoute_dataset.csv` if you want sample quotes shown on the Insights tab).
+2. Go to [share.streamlit.io](https://share.streamlit.io), select your repository (`iamahnaf/Next-word-prediction-using-LSTM`), branch `main`, and set the main file path to `app.py`.
+3. Click **Deploy** — because TensorFlow is no longer required at runtime, deployment is fast and lightweight.
 
 ---
 

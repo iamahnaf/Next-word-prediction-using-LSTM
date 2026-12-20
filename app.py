@@ -1,4 +1,4 @@
-import io
+import json
 import os
 import string
 from typing import Dict, List, Optional, Tuple
@@ -6,38 +6,22 @@ from typing import Dict, List, Optional, Tuple
 import altair as alt
 import pandas as pd
 import streamlit as st
+import torch
+import torch.nn as nn
 
-try:
-    import torch
-    import torch.nn as nn
-
-    TORCH_AVAILABLE = True
-    TORCH_IMPORT_ERROR = ""
-except ImportError as exc:
-    TORCH_AVAILABLE = False
-    TORCH_IMPORT_ERROR = str(exc)
-
-try:
-    from tensorflow.keras.preprocessing.text import Tokenizer
-
-    TF_AVAILABLE = True
-    TF_IMPORT_ERROR = ""
-except ImportError as exc:
-    TF_AVAILABLE = False
-    TF_IMPORT_ERROR = str(exc)
-
-
-# Default hyperparameters matching Next_word_predict.ipynb and next_word.ipynb
+# -----------------------------------------------------------------------------
+# Configuration & Constants
+# -----------------------------------------------------------------------------
 DEFAULT_MODEL_PATH = "next_word_LSTM.pt"
-DEFAULT_DATA_CANDIDATES = ["qoute_dataset.csv", "quote_dataset.csv"]
-DEFAULT_VOCAB_SIZE = 10000
-DEFAULT_EMBED_DIM = 100
-DEFAULT_HIDDEN_DIM = 150
+DEFAULT_VOCAB_PATH = "word_index.json"
+DEFAULT_DATA_PATH = "qoute_dataset.csv"
 DEFAULT_MAX_LEN = 745
 
+# Exact Keras Tokenizer punctuation/filter preprocessing from Next_word_predict.ipynb
 PUNCT_TABLE = str.maketrans("", "", string.punctuation)
+KERAS_FILTERS = '!"#$%&()*+,-./:;<=>?@[\\]^_`{|}~\t\n'
+FILTER_TABLE = str.maketrans(KERAS_FILTERS, " " * len(KERAS_FILTERS))
 
-# Recorded training metrics from Next_word_predict.ipynb
 RECORDED_RNN_METRICS = [
     {"epoch": 1, "loss": 6.7096, "acc": 0.0614},
     {"epoch": 2, "loss": 5.9526, "acc": 0.0987},
@@ -51,61 +35,54 @@ RECORDED_RNN_METRICS = [
     {"epoch": 10, "loss": 3.9662, "acc": 0.2242},
 ]
 
-RECORDED_LSTM_SUMMARY = {
-    "epochs": 100,
-    "start_loss": 6.7890,
-    "end_loss": 0.2592,
-    "start_acc": 0.0519,
-    "end_acc": 0.9484,
-}
+
+# -----------------------------------------------------------------------------
+# Model Definitions
+# -----------------------------------------------------------------------------
+class NextWordRNN(nn.Module):
+    def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.rnn = nn.RNN(embed_dim, hidden_dim, batch_first=True)
+        self.fc = nn.Linear(hidden_dim, vocab_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.rnn(self.embedding(x))
+        return self.fc(out[:, -1, :])
 
 
-if TORCH_AVAILABLE:
+class NextWordLSTM(nn.Module):
+    def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True)
+        self.fc = nn.Linear(hidden_dim, vocab_size)
 
-    class NextWordRNN(nn.Module):
-        def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int):
-            super().__init__()
-            self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-            self.rnn = nn.RNN(embed_dim, hidden_dim, batch_first=True)
-            self.fc = nn.Linear(hidden_dim, vocab_size)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            embedded = self.embedding(x)
-            out, _ = self.rnn(embedded)
-            last_out = out[:, -1, :]
-            return self.fc(last_out)
-
-    class NextWordLSTM(nn.Module):
-        def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int):
-            super().__init__()
-            self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-            self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True)
-            self.fc = nn.Linear(hidden_dim, vocab_size)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            embedded = self.embedding(x)
-            out, _ = self.lstm(embedded)
-            last_out = out[:, -1, :]
-            return self.fc(last_out)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.lstm(self.embedding(x))
+        return self.fc(out[:, -1, :])
 
 
+# -----------------------------------------------------------------------------
+# Artifact Loading (Cached)
+# -----------------------------------------------------------------------------
 def clean_text(text: str) -> str:
     return text.lower().translate(PUNCT_TABLE)
 
 
-def find_default_dataset() -> Optional[str]:
-    for candidate in DEFAULT_DATA_CANDIDATES:
-        if os.path.exists(candidate):
-            return candidate
-    return None
+def text_to_sequence(text: str, word_index: Dict[str, int], num_words: int) -> List[int]:
+    normalized = clean_text(text).translate(FILTER_TABLE)
+    return [
+        word_index[w]
+        for w in normalized.split()
+        if w in word_index and word_index[w] < num_words
+    ]
 
 
-@st.cache_resource(show_spinner="Loading PyTorch model...")
-def load_model_from_bytes(model_bytes: bytes, source_name: str):
+@st.cache_resource(show_spinner=False)
+def load_model(model_path: str):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    buffer = io.BytesIO(model_bytes)
-    state_dict = torch.load(buffer, map_location=device, weights_only=True)
-
+    state_dict = torch.load(model_path, map_location=device, weights_only=True)
     keys = list(state_dict.keys())
     vocab_size, embed_dim = state_dict["embedding.weight"].shape
 
@@ -118,60 +95,71 @@ def load_model_from_bytes(model_bytes: bytes, source_name: str):
         model = NextWordRNN(vocab_size, embed_dim, hidden_dim).to(device)
         arch_name = "NextWordRNN"
     else:
-        raise ValueError(
-            f"Unsupported checkpoint format. Found keys: {keys}. "
-            "Expected keys starting with 'rnn.' or 'lstm.'."
-        )
+        raise ValueError(f"Unsupported checkpoint keys: {keys}")
 
     model.load_state_dict(state_dict)
     model.eval()
 
-    param_count = sum(p.numel() for p in model.parameters())
     meta = {
-        "source_name": source_name,
-        "arch_name": arch_name,
+        "file": os.path.basename(model_path),
+        "arch": arch_name,
         "vocab_size": int(vocab_size),
         "embed_dim": int(embed_dim),
         "hidden_dim": int(hidden_dim),
-        "param_count": int(param_count),
-        "device": str(device),
+        "params": int(sum(p.numel() for p in model.parameters())),
+        "device": str(device).upper(),
         "shapes": {k: tuple(v.shape) for k, v in state_dict.items()},
     }
     return model, device, meta
 
 
-@st.cache_resource(show_spinner="Building vocabulary from dataset...")
-def build_tokenizer_from_bytes(csv_bytes: bytes, vocab_size: int):
-    df = pd.read_csv(io.BytesIO(csv_bytes))
-    if "quote" not in df.columns:
-        raise ValueError(
-            f"Dataset CSV must contain a 'quote' column. Found columns: {list(df.columns)}"
+@st.cache_resource(show_spinner=False)
+def load_vocabulary(vocab_path: str, data_path: str) -> Tuple[Dict[str, int], Dict[int, str]]:
+    if os.path.exists(vocab_path):
+        with open(vocab_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        word_index = {str(k): int(v) for k, v in raw.items()}
+    elif os.path.exists(data_path):
+        # Fallback: rebuild if word_index.json is missing
+        from collections import Counter
+
+        df = pd.read_csv(data_path)
+        counter: Counter = Counter()
+        for quote in df["quote"].astype(str):
+            normalized = clean_text(quote).translate(FILTER_TABLE)
+            counter.update(normalized.split())
+        word_index = {w: i + 1 for i, (w, _) in enumerate(counter.most_common())}
+    else:
+        raise FileNotFoundError(
+            f"Neither '{vocab_path}' nor '{data_path}' was found in the project directory."
         )
 
-    quotes = df["quote"].astype(str).apply(clean_text)
-    tokenizer = Tokenizer(num_words=vocab_size)
-    tokenizer.fit_on_texts(quotes)
+    index_to_word = {idx: word for word, idx in word_index.items()}
+    return word_index, index_to_word
 
-    word_index: Dict[str, int] = tokenizer.word_index
-    index_to_word: Dict[int, str] = {idx: word for word, idx in word_index.items()}
 
-    stats = {
-        "num_rows": int(len(df)),
+@st.cache_data(show_spinner=False)
+def load_sample_quotes(data_path: str) -> Optional[dict]:
+    if not os.path.exists(data_path):
+        return None
+    df = pd.read_csv(data_path)
+    return {
+        "rows": int(len(df)),
         "columns": list(df.columns),
-        "unique_words": int(len(word_index)),
-        "sample_quotes": df["quote"].astype(str).head(5).tolist(),
+        "samples": df[["quote", "Author"]].head(5).to_dict(orient="records")
+        if "Author" in df.columns
+        else [{"quote": q, "Author": ""} for q in df["quote"].head(5).tolist()],
     }
-    return tokenizer, word_index, index_to_word, stats
 
 
 def preprocess_and_pad(
     text: str,
-    tokenizer,
-    device,
+    word_index: Dict[str, int],
+    device: torch.device,
+    num_words: int,
     max_len: int = DEFAULT_MAX_LEN,
-):
-    cleaned = clean_text(text)
-    seq = tokenizer.texts_to_sequences([cleaned])[0]
+) -> torch.Tensor:
+    seq = text_to_sequence(text, word_index, num_words)
     if len(seq) > max_len:
         seq = seq[-max_len:]
     else:
@@ -180,19 +168,19 @@ def preprocess_and_pad(
 
 
 def predict_next_words(
-    model,
-    tokenizer,
+    model: nn.Module,
+    word_index: Dict[str, int],
     index_to_word: Dict[int, str],
-    device,
+    device: torch.device,
+    num_words: int,
     text: str,
     top_k: int = 5,
     max_len: int = DEFAULT_MAX_LEN,
 ) -> List[Tuple[str, float]]:
-    x = preprocess_and_pad(text, tokenizer, device, max_len=max_len)
+    x = preprocess_and_pad(text, word_index, device, num_words, max_len)
     with torch.no_grad():
         logits = model(x)
         probs = torch.softmax(logits, dim=-1).squeeze(0)
-        # Avoid suggesting padding token 0 if present
         probs[0] = 0.0
         top_probs, top_idxs = torch.topk(probs, k=top_k)
 
@@ -202,22 +190,23 @@ def predict_next_words(
     ]
 
 
-def generate_text(
-    model,
-    tokenizer,
+def generate_continuation(
+    model: nn.Module,
+    word_index: Dict[str, int],
     index_to_word: Dict[int, str],
-    device,
+    device: torch.device,
+    num_words: int,
     seed_text: str,
     n_words: int = 10,
     strategy: str = "Greedy",
-    temperature: float = 1.0,
+    temperature: float = 0.8,
     max_len: int = DEFAULT_MAX_LEN,
-) -> Tuple[str, List[str]]:
+) -> List[str]:
     output = seed_text.strip()
     generated: List[str] = []
 
     for _ in range(n_words):
-        x = preprocess_and_pad(output, tokenizer, device, max_len=max_len)
+        x = preprocess_and_pad(output, word_index, device, num_words, max_len)
         with torch.no_grad():
             logits = model(x).squeeze(0)
             logits[0] = float("-inf")
@@ -228,258 +217,417 @@ def generate_text(
                 probs = torch.softmax(scaled, dim=-1)
                 next_idx = int(torch.multinomial(probs, num_samples=1).item())
 
-        next_word = index_to_word.get(next_idx, "<UNK>")
-        generated.append(next_word)
-        output = f"{output} {next_word}" if output else next_word
+        word = index_to_word.get(next_idx, "<UNK>")
+        generated.append(word)
+        output = f"{output} {word}" if output else word
 
-    return output, generated
-
-
-def render_model_info_tab(
-    model_meta: Optional[dict], data_stats: Optional[dict]
-) -> None:
-    st.subheader("Architecture & Loaded Artifacts")
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if model_meta:
-            st.markdown("**Loaded Model Checkpoint**")
-            st.json(
-                {
-                    "file": model_meta["source_name"],
-                    "architecture": model_meta["arch_name"],
-                    "vocab_size": model_meta["vocab_size"],
-                    "embed_dim": model_meta["embed_dim"],
-                    "hidden_dim": model_meta["hidden_dim"],
-                    "total_parameters": f"{model_meta['param_count']:,}",
-                    "device": model_meta["device"],
-                }
-            )
-            st.markdown("**State Dict Tensor Shapes**")
-            shapes_df = pd.DataFrame(
-                [
-                    {"Layer / Parameter": k, "Shape": str(v)}
-                    for k, v in model_meta["shapes"].items()
-                ]
-            )
-            st.dataframe(shapes_df, width="stretch", hide_index=True)
-        else:
-            st.info("Model checkpoint not loaded yet.")
-
-    with col2:
-        if data_stats:
-            st.markdown("**Loaded Dataset & Vocabulary**")
-            st.json(
-                {
-                    "rows": data_stats["num_rows"],
-                    "columns": data_stats["columns"],
-                    "unique_words": data_stats["unique_words"],
-                    "padding_max_len": DEFAULT_MAX_LEN,
-                }
-            )
-            st.markdown("**Sample Quotes**")
-            for q in data_stats["sample_quotes"]:
-                st.caption(f"• {q}")
-        else:
-            st.warning(
-                "Dataset CSV (`qoute_dataset.csv`) is not loaded yet. "
-                "Place it in the project directory or upload it in the sidebar "
-                "so the app can rebuild the exact training vocabulary."
-            )
-
-    st.divider()
-    st.subheader("Recorded Training Results (from `Next_word_predict.ipynb`)")
-    st.caption(
-        "Note: Both models were trained on the same 85,271 prefix→next-word sequences "
-        "with `Adam(lr=1e-3)` and `CrossEntropyLoss`."
-    )
-
-    mcol1, mcol2, mcol3, mcol4 = st.columns(4)
-    mcol1.metric("RNN Final Loss (Epoch 10)", "3.9662", delta="-2.7434")
-    mcol2.metric("RNN Final Acc (Epoch 10)", "22.42%", delta="+16.28%")
-    mcol3.metric(
-        "LSTM Final Loss (Epoch 100)",
-        f"{RECORDED_LSTM_SUMMARY['end_loss']:.4f}",
-        delta=f"{RECORDED_LSTM_SUMMARY['end_loss'] - RECORDED_LSTM_SUMMARY['start_loss']:.4f}",
-    )
-    mcol4.metric(
-        "LSTM Final Acc (Epoch 100)",
-        f"{RECORDED_LSTM_SUMMARY['end_acc'] * 100:.2f}%",
-        delta=f"+{(RECORDED_LSTM_SUMMARY['end_acc'] - RECORDED_LSTM_SUMMARY['start_acc']) * 100:.2f}%",
-    )
-
-    rnn_df = pd.DataFrame(RECORDED_RNN_METRICS)
-    c1, c2 = st.columns(2)
-    with c1:
-        loss_chart = (
-            alt.Chart(rnn_df)
-            .mark_line(point=True)
-            .encode(
-                x=alt.X("epoch:O", title="Epoch"),
-                y=alt.Y("loss:Q", title="Cross-Entropy Loss"),
-                tooltip=["epoch", "loss", "acc"],
-            )
-            .properties(title="NextWordRNN Training Loss (10 Epochs)", height=260)
-        )
-        st.altair_chart(loss_chart, width="stretch")
-    with c2:
-        acc_chart = (
-            alt.Chart(rnn_df)
-            .mark_line(point=True, color="#2e7d32")
-            .encode(
-                x=alt.X("epoch:O", title="Epoch"),
-                y=alt.Y("acc:Q", title="Accuracy", axis=alt.Axis(format="%")),
-                tooltip=["epoch", "loss", "acc"],
-            )
-            .properties(title="NextWordRNN Training Accuracy (10 Epochs)", height=260)
-        )
-        st.altair_chart(acc_chart, width="stretch")
+    return generated
 
 
+# -----------------------------------------------------------------------------
+# Premium Custom CSS
+# -----------------------------------------------------------------------------
+CUSTOM_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+
+:root {
+    --bg: #070B14;
+    --surface: rgba(17, 24, 39, 0.72);
+    --surface-solid: #111827;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-accent: rgba(129, 140, 248, 0.35);
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent-1: #6366F1;
+    --accent-2: #8B5CF6;
+    --accent-3: #38BDF8;
+    --success: #34D399;
+}
+
+/* Global canvas */
+.stApp {
+    background:
+        radial-gradient(900px 500px at 15% -10%, rgba(99, 102, 241, 0.18), transparent 60%),
+        radial-gradient(800px 450px at 85% 0%, rgba(139, 92, 246, 0.14), transparent 55%),
+        radial-gradient(700px 500px at 50% 105%, rgba(56, 189, 248, 0.08), transparent 60%),
+        var(--bg);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--text);
+}
+
+/* Tighten top padding & constrain content width */
+.block-container {
+    max-width: 1120px;
+    padding-top: 2.2rem;
+    padding-bottom: 3rem;
+}
+
+/* Hide default Streamlit chrome */
+#MainMenu { visibility: hidden; }
+footer { visibility: hidden; }
+header[data-testid="stHeader"] {
+    background: transparent;
+}
+
+/* Hero header */
+.hero-wrap {
+    text-align: center;
+    padding: 0.75rem 1rem 1.25rem 1rem;
+    margin-bottom: 0.5rem;
+}
+.hero-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.32rem 0.85rem;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.12);
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    color: #C7D2FE;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin-bottom: 0.9rem;
+}
+.hero-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success);
+    box-shadow: 0 0 10px rgba(52, 211, 153, 0.85);
+    display: inline-block;
+}
+.hero-title {
+    font-size: clamp(2rem, 4vw, 3.1rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.12;
+    margin: 0 0 0.65rem 0;
+    background: linear-gradient(135deg, #FFFFFF 20%, #C7D2FE 60%, #A78BFA 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+.hero-sub {
+    color: var(--muted);
+    font-size: 1.02rem;
+    max-width: 650px;
+    margin: 0 auto 1.15rem auto;
+    line-height: 1.55;
+}
+
+/* Status pills */
+.status-row {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.2rem;
+}
+.status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.3rem 0.78rem;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.75);
+    border: 1px solid var(--border);
+    color: #CBD5E1;
+    font-size: 0.78rem;
+    font-weight: 500;
+}
+.status-pill strong {
+    color: #F8FAFC;
+    font-weight: 600;
+}
+
+/* Glass cards */
+.glass-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 1.45rem 1.55rem;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    margin-bottom: 1rem;
+}
+.pred-hero {
+    background:
+        linear-gradient(145deg, rgba(99, 102, 241, 0.16), rgba(139, 92, 246, 0.08)),
+        var(--surface);
+    border: 1px solid var(--border-accent);
+    border-radius: 20px;
+    padding: 1.8rem 1.5rem;
+    text-align: center;
+    box-shadow: 0 16px 40px rgba(79, 70, 229, 0.18);
+    margin-bottom: 1rem;
+}
+.pred-label {
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #A5B4FC;
+    margin-bottom: 0.5rem;
+}
+.pred-word {
+    font-size: clamp(2.1rem, 4vw, 3rem);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin: 0.1rem 0 0.65rem 0;
+    background: linear-gradient(135deg, #FFFFFF 0%, #C7D2FE 65%, #38BDF8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+.pred-conf {
+    display: inline-block;
+    padding: 0.28rem 0.75rem;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    color: #6EE7B7;
+    font-size: 0.84rem;
+    font-weight: 600;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+/* KPI grid cards */
+.kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 1.15rem 1.25rem;
+    transition: border-color 0.2s ease, transform 0.2s ease;
+}
+.kpi-card:hover {
+    border-color: var(--border-accent);
+    transform: translateY(-2px);
+}
+.kpi-label {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 500;
+    margin-bottom: 0.35rem;
+}
+.kpi-value {
+    color: var(--text);
+    font-size: 1.65rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-family: 'Inter', sans-serif;
+}
+.kpi-sub {
+    color: #6EE7B7;
+    font-size: 0.78rem;
+    font-weight: 600;
+    margin-top: 0.25rem;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+/* Generated text card */
+.gen-card {
+    background:
+        linear-gradient(135deg, rgba(99, 102, 241, 0.12), rgba(15, 23, 42, 0.82)),
+        var(--surface);
+    border: 1px solid var(--border-accent);
+    border-radius: 18px;
+    padding: 1.6rem 1.8rem;
+    font-size: 1.28rem;
+    line-height: 1.7;
+    color: #F8FAFC;
+    box-shadow: 0 12px 32px rgba(79, 70, 229, 0.16);
+    margin-top: 1rem;
+}
+.gen-seed {
+    color: #94A3B8;
+    font-weight: 500;
+}
+.gen-new {
+    color: #FFFFFF;
+    font-weight: 700;
+}
+
+/* Quote card */
+.quote-item {
+    border-left: 2px solid var(--accent-1);
+    padding: 0.45rem 0 0.45rem 0.9rem;
+    margin-bottom: 0.75rem;
+    color: #CBD5E1;
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+.quote-author {
+    color: #818CF8;
+    font-size: 0.78rem;
+    font-weight: 600;
+    margin-top: 0.2rem;
+}
+
+/* Inputs */
+.stTextInput > div > div > input {
+    background: rgba(15, 23, 42, 0.85) !important;
+    border: 1px solid rgba(148, 163, 184, 0.22) !important;
+    border-radius: 12px !important;
+    color: #F8FAFC !important;
+    padding: 0.72rem 0.95rem !important;
+    font-size: 1rem !important;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease !important;
+}
+.stTextInput > div > div > input:focus {
+    border-color: #818CF8 !important;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.22) !important;
+}
+
+/* Buttons */
+.stButton > button {
+    border-radius: 10px !important;
+    border: 1px solid rgba(148, 163, 184, 0.2) !important;
+    background: rgba(30, 41, 59, 0.72) !important;
+    color: #E2E8F0 !important;
+    font-weight: 500 !important;
+    transition: all 0.18s ease !important;
+}
+.stButton > button:hover {
+    border-color: rgba(129, 140, 248, 0.55) !important;
+    background: rgba(79, 70, 229, 0.22) !important;
+    color: #FFFFFF !important;
+    transform: translateY(-1px);
+}
+.stButton > button[kind="primary"] {
+    background: linear-gradient(135deg, #6366F1, #8B5CF6) !important;
+    border: 1px solid rgba(165, 180, 252, 0.35) !important;
+    color: #FFFFFF !important;
+    font-weight: 600 !important;
+    box-shadow: 0 8px 22px rgba(99, 102, 241, 0.32) !important;
+}
+.stButton > button[kind="primary"]:hover {
+    background: linear-gradient(135deg, #4F46E5, #7C3AED) !important;
+    box-shadow: 0 10px 28px rgba(99, 102, 241, 0.45) !important;
+}
+
+/* Tabs */
+.stTabs [data-baseweb="tab-list"] {
+    gap: 0.45rem;
+    background: rgba(15, 23, 42, 0.65);
+    padding: 0.38rem;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    justify-content: center;
+    margin-bottom: 1.25rem;
+}
+.stTabs [data-baseweb="tab"] {
+    border-radius: 10px;
+    padding: 0.5rem 1.2rem;
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 0.9rem;
+    border: none !important;
+    background: transparent;
+}
+.stTabs [aria-selected="true"] {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.28), rgba(139, 92, 246, 0.22)) !important;
+    color: #FFFFFF !important;
+    box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.4);
+}
+.stTabs [data-baseweb="tab-highlight"] {
+    display: none;
+}
+
+/* Section caption helper */
+.section-eyebrow {
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #818CF8;
+    margin-bottom: 0.35rem;
+}
+.app-footer {
+    text-align: center;
+    color: #64748B;
+    font-size: 0.8rem;
+    margin-top: 2.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid rgba(148, 163, 184, 0.1);
+}
+</style>
+"""
+
+
+# -----------------------------------------------------------------------------
+# Main App
+# -----------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(
-        page_title="Next-Word Prediction",
-        page_icon="✍️",
+        page_title="Next-Word Prediction Studio",
+        page_icon="✦",
         layout="wide",
+        initial_sidebar_state="collapsed",
     )
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
-    st.title("Next-Word Prediction Studio")
-    st.caption(
-        "Interactive Streamlit interface for the PyTorch quote-corpus next-word predictor "
-        "(`NextWordRNN` / `NextWordLSTM`)."
-    )
-
-    # Sidebar: Artifact loading & settings
-    st.sidebar.header("Settings")
-
-    default_csv = find_default_dataset()
-    uploaded_data = None
-    if default_csv is None:
-        uploaded_data = st.sidebar.file_uploader(
-            "Upload `qoute_dataset.csv` (needed for word dictionary)",
-            type=["csv"],
-            help="The `.pt` file only saved model weights, not the word-to-index vocabulary.",
-        )
-
-    max_len = st.sidebar.number_input(
-        "Max sequence length",
-        min_value=10,
-        max_value=2000,
-        value=DEFAULT_MAX_LEN,
-        step=5,
-        help="Training sequences were pre-padded to 745 tokens.",
-    )
-
-    with st.sidebar.expander("Advanced: use a different model"):
-        uploaded_model = st.file_uploader(
-            "Replace model checkpoint (.pt)",
-            type=["pt", "pth"],
-            help=f"Optional override. By default, `{DEFAULT_MODEL_PATH}` is loaded automatically.",
-        )
-
-    # Dependency checks
-    missing_deps = []
-    if not TORCH_AVAILABLE:
-        missing_deps.append(f"`torch` ({TORCH_IMPORT_ERROR})")
-    if not TF_AVAILABLE:
-        missing_deps.append(f"`tensorflow` ({TF_IMPORT_ERROR})")
-
-    if missing_deps:
-        st.error(
-            "Missing required dependencies for live inference:\n\n"
-            + "\n".join(f"- {d}" for d in missing_deps)
-            + "\n\nInstall them with:\n```bash\npip install -r requirements.txt\n```"
-        )
-        tab_info = st.tabs(["Model & Project Info"])[0]
-        with tab_info:
-            render_model_info_tab(None, None)
-        return
-
-    # Load model checkpoint
-    model = None
-    device = None
-    model_meta = None
+    # Load model & vocabulary automatically (zero upload prompts!)
     try:
-        if uploaded_model is not None:
-            model, device, model_meta = load_model_from_bytes(
-                uploaded_model.getvalue(), uploaded_model.name
-            )
-        elif os.path.exists(DEFAULT_MODEL_PATH):
-            with open(DEFAULT_MODEL_PATH, "rb") as f:
-                model, device, model_meta = load_model_from_bytes(
-                    f.read(), DEFAULT_MODEL_PATH
-                )
-        else:
-            st.sidebar.warning(
-                f"`{DEFAULT_MODEL_PATH}` not found. Upload a `.pt` checkpoint above."
-            )
+        model, device, meta = load_model(DEFAULT_MODEL_PATH)
+        word_index, index_to_word = load_vocabulary(DEFAULT_VOCAB_PATH, DEFAULT_DATA_PATH)
+        sample_info = load_sample_quotes(DEFAULT_DATA_PATH)
     except Exception as exc:
-        st.sidebar.error(f"Failed to load model: {exc}")
+        st.error(f"Startup error: {exc}")
+        st.stop()
 
-    # Load dataset / rebuild tokenizer
-    tokenizer = None
-    index_to_word = None
-    data_stats = None
-    vocab_size = model_meta["vocab_size"] if model_meta else DEFAULT_VOCAB_SIZE
-
-    try:
-        if uploaded_data is not None:
-            tokenizer, _, index_to_word, data_stats = build_tokenizer_from_bytes(
-                uploaded_data.getvalue(), vocab_size
-            )
-        elif default_csv is not None:
-            with open(default_csv, "rb") as f:
-                tokenizer, _, index_to_word, data_stats = build_tokenizer_from_bytes(
-                    f.read(), vocab_size
-                )
-        else:
-            st.sidebar.warning(
-                "`qoute_dataset.csv` not found in the project folder. "
-                "Upload it above to enable predictions."
-            )
-    except Exception as exc:
-        st.sidebar.error(f"Failed to build tokenizer: {exc}")
-
-    # Status badges in sidebar
-    st.sidebar.divider()
-    st.sidebar.subheader("Status")
-    if model_meta:
-        st.sidebar.success(
-            f"Model: **{model_meta['arch_name']}** (`{model_meta['device']}`)"
-        )
-        if (
-            model_meta["source_name"] == DEFAULT_MODEL_PATH
-            and model_meta["arch_name"] == "NextWordRNN"
-        ):
-            st.sidebar.info(
-                "Heads up: `next_word_LSTM.pt` actually stores `NextWordRNN` weights "
-                "(keys `embedding.*`, `rnn.*`, `fc.*`). Auto-detected correctly."
-            )
-    else:
-        st.sidebar.error("Model: Not loaded")
-
-    if data_stats:
-        st.sidebar.success(f"Vocab: **{data_stats['unique_words']:,}** words")
-    else:
-        st.sidebar.error("Vocab: Missing `qoute_dataset.csv`")
-
-    # Main tabs
-    tab_predict, tab_generate, tab_info = st.tabs(
-        ["Next-Word Predictor", "Text Generator", "Model & Project Info"]
+    # Hero header
+    st.markdown(
+        f"""
+        <div class="hero-wrap">
+            <div class="hero-badge">
+                <span class="hero-dot"></span>
+                PyTorch &bull; {meta['arch']} &bull; Ready
+            </div>
+            <h1 class="hero-title">Next-Word Prediction Studio</h1>
+            <p class="hero-sub">
+                Type any phrase to predict the most likely next word or generate a continuation
+                using a PyTorch sequence model trained on 3,038 curated quotes.
+            </p>
+            <div class="status-row">
+                <span class="status-pill">Model: <strong>{meta['file']}</strong></span>
+                <span class="status-pill">Vocabulary: <strong>{len(word_index):,} words</strong></span>
+                <span class="status-pill">Parameters: <strong>{meta['params']:,}</strong></span>
+                <span class="status-pill">Device: <strong>{meta['device']}</strong></span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-    ready = model is not None and tokenizer is not None and index_to_word is not None
+    tab_predict, tab_generate, tab_insights = st.tabs(
+        ["Next-Word Predictor", "Text Generator", "Model & Insights"]
+    )
 
-    # ---- TAB 1: Next-Word Predictor ----
+    # -------------------------------------------------------------------------
+    # TAB 1: Next-Word Predictor
+    # -------------------------------------------------------------------------
     with tab_predict:
-        st.subheader("Predict the Next Word")
-
         if "prompt_input" not in st.session_state:
             st.session_state.prompt_input = "the world as we have"
         if "pending_prompt" in st.session_state:
             st.session_state.prompt_input = st.session_state.pop("pending_prompt")
 
-        st.write("**Try an example prompt:**")
+        in_col, k_col = st.columns([4, 1], vertical_alignment="bottom")
+        with in_col:
+            prompt = st.text_input(
+                "Enter your phrase",
+                key="prompt_input",
+                placeholder="Start typing a phrase, e.g. it is our...",
+            )
+        with k_col:
+            top_k = st.slider("Top-K words", min_value=3, max_value=12, value=5)
+
+        st.markdown(
+            '<div class="section-eyebrow" style="margin-top:0.2rem;">Quick examples</div>',
+            unsafe_allow_html=True,
+        )
         examples = [
             "what are you",
             "the world as we have",
@@ -488,54 +636,60 @@ def main() -> None:
         ]
         ex_cols = st.columns(len(examples))
         for col, ex in zip(ex_cols, examples):
-            if col.button(f'"{ex}"', width="stretch"):
-                st.session_state.prompt_input = ex
+            if col.button(f'"{ex}"', key=f"ex_{ex}", width="stretch"):
+                st.session_state.pending_prompt = ex
                 st.rerun()
 
-        in_col, k_col = st.columns([4, 1])
-        with in_col:
-            prompt = st.text_input(
-                "Input phrase",
-                key="prompt_input",
-                placeholder="Type a phrase to predict the next word...",
-            )
-        with k_col:
-            top_k = st.slider("Top-K", min_value=1, max_value=15, value=5)
+        st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
 
-        if not ready:
-            st.warning(
-                "Load both a model checkpoint (`.pt`) and `qoute_dataset.csv` in the sidebar "
-                "to run live predictions."
+        if not prompt.strip():
+            st.markdown(
+                '<div class="glass-card" style="text-align:center;color:#94A3B8;">'
+                "Type a phrase above to see real-time next-word predictions."
+                "</div>",
+                unsafe_allow_html=True,
             )
-        elif not prompt.strip():
-            st.info("Enter a phrase above to see next-word predictions.")
         else:
             preds = predict_next_words(
                 model,
-                tokenizer,
+                word_index,
                 index_to_word,
                 device,
+                meta["vocab_size"],
                 prompt,
                 top_k=top_k,
-                max_len=int(max_len),
+                max_len=DEFAULT_MAX_LEN,
             )
             best_word, best_prob = preds[0]
 
-            rcol1, rcol2 = st.columns([1, 2])
-            with rcol1:
-                st.metric("Top Prediction", best_word, f"{best_prob * 100:.2f}% confidence")
-                st.markdown("**Click a word to append it:**")
-                btn_cols = st.columns(min(len(preds), 3))
-                for i, (word, prob) in enumerate(preds[:6]):
-                    if btn_cols[i % len(btn_cols)].button(
+            left, right = st.columns([1.05, 1.65], gap="large")
+            with left:
+                st.markdown(
+                    f"""
+                    <div class="pred-hero">
+                        <div class="pred-label">Most Likely Next Word</div>
+                        <div class="pred-word">{best_word}</div>
+                        <span class="pred-conf">{best_prob * 100:.2f}% confidence</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                st.markdown(
+                    '<div class="section-eyebrow">Click to append &amp; keep writing</div>',
+                    unsafe_allow_html=True,
+                )
+                chip_cols = st.columns(3)
+                for idx, (word, _) in enumerate(preds[:6]):
+                    if chip_cols[idx % 3].button(
                         f"+ {word}",
-                        key=f"append_{i}_{word}",
+                        key=f"chip_{idx}_{word}",
                         width="stretch",
                     ):
                         st.session_state.pending_prompt = f"{prompt.strip()} {word}"
                         st.rerun()
 
-            with rcol2:
+            with right:
                 pred_df = pd.DataFrame(
                     [
                         {
@@ -548,42 +702,75 @@ def main() -> None:
                 )
                 chart = (
                     alt.Chart(pred_df)
-                    .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
+                    .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6)
                     .encode(
                         x=alt.X(
                             "Probability:Q",
-                            axis=alt.Axis(format="%"),
-                            title="Probability",
+                            axis=alt.Axis(
+                                format="%",
+                                title="Predicted Probability",
+                                labelColor="#94A3B8",
+                                titleColor="#CBD5E1",
+                                gridColor="rgba(148,163,184,0.12)",
+                            ),
                         ),
-                        y=alt.Y("Word:N", sort="-x", title=""),
-                        tooltip=["Word", "Confidence (%)"],
+                        y=alt.Y(
+                            "Word:N",
+                            sort="-x",
+                            axis=alt.Axis(
+                                title=None,
+                                labelColor="#F8FAFC",
+                                labelFontSize=13,
+                                labelFontWeight=600,
+                            ),
+                        ),
+                        color=alt.Color(
+                            "Probability:Q",
+                            scale=alt.Scale(range=["#4F46E5", "#8B5CF6", "#38BDF8"]),
+                            legend=None,
+                        ),
+                        tooltip=[
+                            alt.Tooltip("Word:N", title="Candidate"),
+                            alt.Tooltip("Confidence (%):Q", title="Confidence (%)"),
+                        ],
                     )
-                    .properties(height=max(200, 32 * len(pred_df)))
+                    .properties(
+                        height=max(245, 38 * len(pred_df)),
+                        background="transparent",
+                    )
+                    .configure_view(strokeOpacity=0)
+                    .configure(padding={"left": 6, "right": 12, "top": 12, "bottom": 6})
                 )
+                st.markdown('<div class="section-eyebrow">Top candidates</div>', unsafe_allow_html=True)
                 st.altair_chart(chart, width="stretch")
 
-            with st.expander("View prediction table"):
-                st.dataframe(pred_df, width="stretch", hide_index=True)
+                with st.expander("View exact probabilities table"):
+                    st.dataframe(pred_df, width="stretch", hide_index=True)
 
-    # ---- TAB 2: Text Generator ----
+    # -------------------------------------------------------------------------
+    # TAB 2: Text Generator
+    # -------------------------------------------------------------------------
     with tab_generate:
-        st.subheader("Generate Multi-Word Text")
-
-        seed_text = st.text_input(
-            "Seed text",
-            value="are you a",
-            placeholder="Starting phrase...",
+        st.markdown(
+            '<div class="section-eyebrow">Auto-regressive text continuation</div>',
+            unsafe_allow_html=True,
         )
-        gcol1, gcol2, gcol3 = st.columns(3)
-        with gcol1:
+        seed_text = st.text_input(
+            "Seed phrase",
+            value="are you a",
+            placeholder="Starting text to continue...",
+        )
+
+        g1, g2, g3 = st.columns([1.2, 1.4, 1.2])
+        with g1:
             n_words = st.slider("Words to generate", min_value=1, max_value=30, value=10)
-        with gcol2:
+        with g2:
             strategy = st.radio(
                 "Decoding strategy",
                 options=["Greedy", "Temperature Sampling"],
                 horizontal=True,
             )
-        with gcol3:
+        with g3:
             temperature = st.slider(
                 "Temperature",
                 min_value=0.1,
@@ -591,39 +778,154 @@ def main() -> None:
                 value=0.8,
                 step=0.1,
                 disabled=(strategy == "Greedy"),
-                help="Lower values are more deterministic; higher values add variety.",
+                help="Lower = more deterministic, higher = more creative.",
             )
 
-        gen_btn = st.button("Generate", type="primary", disabled=not ready)
-
-        if not ready:
-            st.warning(
-                "Load both a model checkpoint (`.pt`) and `qoute_dataset.csv` in the sidebar "
-                "to generate text."
-            )
-        elif gen_btn:
+        if st.button("Generate Continuation", type="primary", width="stretch"):
             if not seed_text.strip():
-                st.info("Please enter a seed phrase first.")
+                st.warning("Please enter a seed phrase first.")
             else:
-                with st.spinner("Generating..."):
-                    full_text, new_words = generate_text(
+                with st.spinner("Generating next words..."):
+                    generated_words = generate_continuation(
                         model,
-                        tokenizer,
+                        word_index,
                         index_to_word,
                         device,
+                        meta["vocab_size"],
                         seed_text=seed_text,
                         n_words=n_words,
                         strategy=strategy,
                         temperature=temperature,
-                        max_len=int(max_len),
+                        max_len=DEFAULT_MAX_LEN,
                     )
-                st.markdown("**Generated Output**")
-                st.success(f"**{seed_text.strip()}** {' '.join(new_words)}")
-                st.caption(f"Full text: {full_text}")
+                st.markdown(
+                    f"""
+                    <div class="gen-card">
+                        <div class="pred-label" style="margin-bottom:0.65rem;">Generated Output ({strategy})</div>
+                        <span class="gen-seed">{seed_text.strip()}</span>
+                        <span class="gen-new"> {' '.join(generated_words)}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
-    # ---- TAB 3: Model & Project Info ----
-    with tab_info:
-        render_model_info_tab(model_meta, data_stats)
+    # -------------------------------------------------------------------------
+    # TAB 3: Model & Insights
+    # -------------------------------------------------------------------------
+    with tab_insights:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(
+            """
+            <div class="kpi-card">
+                <div class="kpi-label">RNN Final Loss (10 ep)</div>
+                <div class="kpi-value">3.9662</div>
+                <div class="kpi-sub">↓ from 6.7096</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        k2.markdown(
+            """
+            <div class="kpi-card">
+                <div class="kpi-label">RNN Final Acc (10 ep)</div>
+                <div class="kpi-value">22.42%</div>
+                <div class="kpi-sub">↑ from 6.14%</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        k3.markdown(
+            """
+            <div class="kpi-card">
+                <div class="kpi-label">LSTM Final Loss (100 ep)</div>
+                <div class="kpi-value">0.2592</div>
+                <div class="kpi-sub">↓ from 6.7890</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        k4.markdown(
+            """
+            <div class="kpi-card">
+                <div class="kpi-label">LSTM Final Acc (100 ep)</div>
+                <div class="kpi-value">94.84%</div>
+                <div class="kpi-sub">↑ from 5.19%</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
+
+        rnn_df = pd.DataFrame(RECORDED_RNN_METRICS)
+        c1, c2 = st.columns(2, gap="large")
+        with c1:
+            st.markdown('<div class="section-eyebrow">RNN Training Loss (10 Epochs)</div>', unsafe_allow_html=True)
+            loss_chart = (
+                alt.Chart(rnn_df)
+                .mark_line(point=True, strokeWidth=2.5, color="#818CF8")
+                .encode(
+                    x=alt.X("epoch:O", title="Epoch", axis=alt.Axis(labelColor="#94A3B8", titleColor="#CBD5E1")),
+                    y=alt.Y("loss:Q", title="Cross-Entropy Loss", axis=alt.Axis(labelColor="#94A3B8", titleColor="#CBD5E1", gridColor="rgba(148,163,184,0.12)")),
+                    tooltip=["epoch", "loss", "acc"],
+                )
+                .properties(height=260, background="transparent")
+                .configure_view(strokeOpacity=0)
+            )
+            st.altair_chart(loss_chart, width="stretch")
+
+        with c2:
+            st.markdown('<div class="section-eyebrow">RNN Training Accuracy (10 Epochs)</div>', unsafe_allow_html=True)
+            acc_chart = (
+                alt.Chart(rnn_df)
+                .mark_line(point=True, strokeWidth=2.5, color="#34D399")
+                .encode(
+                    x=alt.X("epoch:O", title="Epoch", axis=alt.Axis(labelColor="#94A3B8", titleColor="#CBD5E1")),
+                    y=alt.Y("acc:Q", title="Accuracy", axis=alt.Axis(format="%", labelColor="#94A3B8", titleColor="#CBD5E1", gridColor="rgba(148,163,184,0.12)")),
+                    tooltip=["epoch", "loss", "acc"],
+                )
+                .properties(height=260, background="transparent")
+                .configure_view(strokeOpacity=0)
+            )
+            st.altair_chart(acc_chart, width="stretch")
+
+        st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
+        d1, d2 = st.columns([1, 1.15], gap="large")
+        with d1:
+            st.markdown('<div class="section-eyebrow">Loaded Checkpoint Architecture</div>', unsafe_allow_html=True)
+            shapes_df = pd.DataFrame(
+                [{"Layer": k, "Tensor Shape": str(v)} for k, v in meta["shapes"].items()]
+            )
+            st.dataframe(shapes_df, width="stretch", hide_index=True)
+            st.caption(
+                f"Active checkpoint `{meta['file']}` stores `{meta['arch']}` weights "
+                f"({meta['embed_dim']}-dim embedding, {meta['hidden_dim']}-dim hidden state, "
+                f"{meta['vocab_size']:,} output classes, max sequence length {DEFAULT_MAX_LEN})."
+            )
+
+        with d2:
+            st.markdown('<div class="section-eyebrow">Sample Quotes from Corpus</div>', unsafe_allow_html=True)
+            if sample_info:
+                for item in sample_info["samples"]:
+                    author = item.get("Author") or ""
+                    st.markdown(
+                        f"""
+                        <div class="quote-item">
+                            {item['quote']}
+                            {f'<div class="quote-author">— {author}</div>' if author else ''}
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+            else:
+                st.caption("Using prebuilt `word_index.json` (CSV optional at runtime).")
+
+    st.markdown(
+        '<div class="app-footer">Built with PyTorch &amp; Streamlit &bull; '
+        'Next-Word Prediction using RNN / LSTM &bull; '
+        'Repository: github.com/iamahnaf/Next-word-prediction-using-LSTM</div>',
+        unsafe_allow_html=True,
+    )
 
 
 if __name__ == "__main__":

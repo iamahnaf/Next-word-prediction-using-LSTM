@@ -2,7 +2,7 @@
 
 An NLP project that trains PyTorch sequence models (`NextWordRNN` and `NextWordLSTM`) on a quotes dataset to predict the next word and generate short text continuations, bundled with an interactive **Streamlit** web interface.
 
-Repository: <https://github.com/iamahnaf/Next-word-prediction-using-LSTM>
+
 
 ---
 
